@@ -1,6 +1,6 @@
-// espnow_link.cpp - Receive SensorPackets from nodes and track every node.
+// espnow_link.cpp - Receive SensorPackets from nodes, ACK them, track every node.
 // The receive callback runs in the Wi-Fi task: it only copies the packet into
-// a queue. nodeTask does the work (duplicate detection, statistics).
+// a queue. nodeTask does the work (ACK, duplicate detection, statistics).
 #include "app.h"
 #include <WiFi.h>
 #include <esp_now.h>
@@ -29,6 +29,22 @@ void espnowBegin() {
   Serial.printf("[espnow] ready on channel %d, gateway MAC %s\n", WiFi.channel(), WiFi.macAddress().c_str());
 }
 
+static void sendAck(const uint8_t *mac, const SensorPacket &p) {
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+  }
+  AckPacket ack = {};
+  ack.type = MSG_ACK;
+  ack.version = PROTO_VERSION;
+  memcpy(ack.node_id, p.node_id, NODE_ID_LEN);
+  ack.seq = p.seq;
+  esp_now_send(mac, (const uint8_t *)&ack, sizeof(ack));
+}
+
 static NodeState *findOrAddNode(const char *id) {
   for (int i = 0; i < g.nodeCount; i++)
     if (strncmp(g.nodes[i].id, id, NODE_ID_LEN) == 0) return &g.nodes[i];
@@ -50,6 +66,15 @@ const NodeState *primaryOutdoorNode() {
   return best;
 }
 
+const NodeState *mq135Node() {
+  for (int i = 0; i < g.nodeCount; ++i) {
+    const NodeState &n = g.nodes[i];
+    if (n.received && !n.simulated && strcmp(n.id, MQ135_NODE_ID) == 0 && n.last.smoke_raw <= 4095)
+      return &n;
+  }
+  return nullptr;
+}
+
 void nodeTask(void *) {
   RxPacket rx;
   for (;;) {
@@ -58,10 +83,13 @@ void nodeTask(void *) {
     if (p.type != MSG_SENSOR || p.version != PROTO_VERSION) continue;
     p.node_id[NODE_ID_LEN - 1] = '\0';
 
+    sendAck(rx.mac, p); // ACK first: keeps node-side latency and retries low
+
     Lock l;
     NodeState *n = findOrAddNode(p.node_id);
     if (!n) continue;
-    bool fresh = n->received == 0 || p.seq > n->last.seq || p.seq + 1000 < n->last.seq /* node rebooted */;
+    bool fresh = n->received == 0 || p.seq > n->last.seq ||
+                 (p.seq < n->last.seq && p.uptime_ms < n->last.uptime_ms); // node rebooted
     if (!fresh) {
       n->duplicates++; // we got it before; our ACK was lost and the node re-sent
       continue;
@@ -71,5 +99,9 @@ void nodeTask(void *) {
     n->lastSeenMs = millis();
     n->received++;
     n->simulated = p.sensor_flags & SF_SIMULATED;
+    if (!n->simulated && strcmp(n->id, MQ135_NODE_ID) == 0)
+      Serial.printf("[espnow] MQ135 node=%s seq=%lu raw=%u %s\n", n->id,
+                    (unsigned long)p.seq, p.smoke_raw,
+                    (p.sensor_flags & SF_SMOKE) ? "ready" : "warming-up");
   }
 }
