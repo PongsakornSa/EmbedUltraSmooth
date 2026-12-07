@@ -1,4 +1,5 @@
-// cloud.cpp - Wi-Fi, NETPIE (MQTT over TLS, E5), dashboard commands and OTA updates (E6).
+// cloud.cpp - Wi-Fi, NETPIE (MQTT over TLS, E5), store-and-forward (E4),
+// dashboard commands and OTA updates (E6).
 #include "app.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -122,6 +123,50 @@ static String buildSnapshot() {
   return s;
 }
 
+// ------------------------------------------------------------------ store-and-forward
+static void bufferAppend(const String &line) {
+  File f = LittleFS.open(BUFFER_FILE, FILE_APPEND);
+  if (!f) return;
+  if (f.size() + line.length() + 1 > BUFFER_MAX_BYTES) { // full: keep the oldest data, drop new
+    f.close();
+    return;
+  }
+  f.println(line);
+  f.close();
+  Lock l;
+  g.stats.buffered++;
+}
+
+// Publish buffered records (oldest first). Returns true when the buffer is empty.
+static bool bufferFlush() {
+  if (!LittleFS.exists(BUFFER_FILE)) return true;
+  File f = LittleFS.open(BUFFER_FILE, FILE_READ);
+  if (!f) return true;
+  int sent = 0;
+  String failed; // line that could not be published (kept for next time)
+  while (f.available() && sent < BUFFER_FLUSH_PER_LOOP) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.isEmpty()) continue;
+    if (!mqtt.publish(TOPIC_SHADOW, line.c_str())) { failed = line + "\n"; break; }
+    sent++;
+    mqtt.loop();
+  }
+  String rest = failed + f.readString(); // everything not yet published
+  f.close();
+  bool empty = rest.isEmpty();
+  if (empty) {
+    LittleFS.remove(BUFFER_FILE);
+  } else {
+    File w = LittleFS.open(BUFFER_FILE, FILE_WRITE);
+    if (w) { w.print(rest); w.close(); }
+  }
+  Lock l;
+  g.stats.flushed += sent;
+  if (empty) g.stats.buffered = 0;
+  return empty;
+}
+
 // ------------------------------------------------------------------ commands
 // Dashboard publishes JSON to @msg/cmd, e.g. {"ac":"on"} {"window":"auto"} {"estop":"reset"}
 static void onMqtt(char *topic, byte *payload, unsigned int len) {
@@ -198,6 +243,7 @@ void cloudTask(void *) {
       }
       if (mqtt.connected()) {
         mqtt.loop();
+        bufferFlush();
       }
     } else {
       if (wifiLostSince == 0) wifiLostSince = now;
@@ -216,6 +262,7 @@ void cloudTask(void *) {
         if (ok) g.stats.published++;
         else g.stats.publishFailed++;
       }
+      if (!ok) bufferAppend(snap); // store-and-forward: keep it until the cloud is back
     }
 
     digitalWrite(PIN_LED_STATUS, cloudOk ? HIGH : ((now / 500) % 2));
