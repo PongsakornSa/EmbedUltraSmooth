@@ -75,6 +75,18 @@ const NodeState *mq135Node() {
   return nullptr;
 }
 
+const NodeState *soundNode() {
+  const NodeState *best = nullptr;
+  for (int i = 0; i < g.nodeCount; ++i) {
+    const NodeState &n = g.nodes[i];
+    if (!n.received || n.simulated || !(n.last.sensor_flags & SF_SOUND)) continue;
+    if (millis() - n.lastSeenMs > NODE_OFFLINE_MS) continue;
+    if (strcmp(n.id, SOUND_NODE_ID) == 0) return &n;
+    if (!best || n.lastSeenMs > best->lastSeenMs) best = &n;
+  }
+  return best;
+}
+
 void nodeTask(void *) {
   RxPacket rx;
   for (;;) {
@@ -100,8 +112,9 @@ void nodeTask(void *) {
     n->received++;
     n->simulated = p.sensor_flags & SF_SIMULATED;
     if (!n->simulated && strcmp(n->id, MQ135_NODE_ID) == 0)
-      Serial.printf("[espnow] MQ135 node=%s seq=%lu raw=%u %s\n", n->id,
+      Serial.printf("[espnow] MQ135 node=%s seq=%lu raw=%u %s sound=%u temp=%s\n", n->id,
                     (unsigned long)p.seq, p.smoke_raw,
-                    (p.sensor_flags & SF_SMOKE) ? "ready" : "warming-up");
+                    (p.sensor_flags & SF_SMOKE) ? "ready" : "warming-up",
+                    p.sound_raw, (p.sensor_flags & SF_SHT) ? String(p.temp_c, 1).c_str() : "-");
   }
 }

@@ -9,7 +9,7 @@
 #include "app.h"
 
 Shared g;
-SemaphoreHandle_t gMutex;
+SemaphoreHandle_t gMutex, gTlsMutex;
 QueueHandle_t qEvents, qIsr, qPackets, qAlerts;
 TaskHandle_t hWindowTask;
 
@@ -31,6 +31,7 @@ void setup() {
 #endif
 
   gMutex = xSemaphoreCreateMutex();
+  gTlsMutex = xSemaphoreCreateMutex();
   qEvents = xQueueCreate(16, sizeof(Event));
   qIsr = xQueueCreate(16, sizeof(uint8_t));
   qPackets = xQueueCreate(16, sizeof(SensorPacket) + 6);
@@ -55,11 +56,16 @@ void setup() {
   Serial.printf("[gw] receiver + web server; MQ-135 source node=%s, local sensors/window actuator disabled\n", MQ135_NODE_ID);
 #endif
 #if GATEWAY_GAS_FAN_CONTROL
+#if GATEWAY_HW_ESTOP
   pinMode(PIN_BTN_ESTOP, INPUT_PULLUP);
-  fanBegin(); // model-controlled fan output; emergency-stop input is active-low
-  Serial.printf("[gw] gas fan model enabled: GPIO%d relay active-%s, GPIO%d stop\n",
-                PIN_FAN_RELAY, FAN_RELAY_ACTIVE_LOW ? "low" : "high", PIN_BTN_ESTOP);
 #endif
+  fanBegin(); // fan relay: AI auto mode, or manual / emergency stop from the web page
+  Serial.printf("[gw] gas fan model enabled: GPIO%d relay active-%s, E-stop %s\n",
+                PIN_FAN_RELAY, FAN_RELAY_ACTIVE_LOW ? "low" : "high",
+                GATEWAY_HW_ESTOP ? "web + GPIO25" : "web only");
+#endif
+  pinMode(PIN_LIGHT_AO, INPUT); // LDR A0, sampled by the web server loop
+  flameBegin(); // flame task (prio 4) + DO edge interrupt
   xTaskCreatePinnedToCore(nodeTask,    "node",    4096, nullptr, 3, nullptr, 1);
   // cloud task on core 0 next to the Wi-Fi stack; it also starts ESP-NOW
   xTaskCreatePinnedToCore(cloudTask,   "cloud",  12288, nullptr, 1, nullptr, 0);
