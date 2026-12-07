@@ -1,6 +1,6 @@
-// espnow_link.cpp - Receive SensorPackets from nodes and track every node.
+// espnow_link.cpp - Receive SensorPackets from nodes, ACK them, track every node.
 // The receive callback runs in the Wi-Fi task: it only copies the packet into
-// a queue. nodeTask does the work (duplicate detection, statistics).
+// a queue. nodeTask does the work (ACK, duplicate detection, statistics).
 #include "app.h"
 #include <WiFi.h>
 #include <esp_now.h>
@@ -27,6 +27,22 @@ void espnowBegin() {
   }
   esp_now_register_recv_cb(onRecv);
   Serial.printf("[espnow] ready on channel %d, gateway MAC %s\n", WiFi.channel(), WiFi.macAddress().c_str());
+}
+
+static void sendAck(const uint8_t *mac, const SensorPacket &p) {
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+  }
+  AckPacket ack = {};
+  ack.type = MSG_ACK;
+  ack.version = PROTO_VERSION;
+  memcpy(ack.node_id, p.node_id, NODE_ID_LEN);
+  ack.seq = p.seq;
+  esp_now_send(mac, (const uint8_t *)&ack, sizeof(ack));
 }
 
 static NodeState *findOrAddNode(const char *id) {
@@ -57,6 +73,8 @@ void nodeTask(void *) {
     SensorPacket &p = rx.pkt;
     if (p.type != MSG_SENSOR || p.version != PROTO_VERSION) continue;
     p.node_id[NODE_ID_LEN - 1] = '\0';
+
+    sendAck(rx.mac, p); // ACK first: keeps node-side latency and retries low
 
     Lock l;
     NodeState *n = findOrAddNode(p.node_id);
