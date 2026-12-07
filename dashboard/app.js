@@ -22,7 +22,11 @@ const SRC_TH = { button: 'ปุ่ม', dashboard: 'เว็บ', ai: 'AI', ru
 const $ = (id) => document.getElementById(id);
 let cfg = loadCfg();
 let last = null;
+let chart = null;
+let metric = 'temp';
+let rangeH = 1;
 let pollTimer = null;
+let histTimer = null;
 
 // ---------- settings ----------
 function loadCfg() {
@@ -244,11 +248,93 @@ document.querySelectorAll('.seg[data-target]').forEach((seg) => {
 });
 $('btn-estop').onclick = () => sendCmd({ estop: 'reset' }, [$('btn-estop')]);
 
+// ---------- history ----------
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+async function loadHistory() {
+  const m = METRICS[metric];
+  const attrs = m.series.map((s) => s[0]);
+  setText('chart_note', 'กำลังโหลด…');
+  try {
+    const r = await fetch(FEED, {
+      method: 'POST',
+      headers: { Authorization: authHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_relative: { value: rangeH, unit: 'hours' },
+        metrics: [{
+          name: cfg.clientId,
+          tags: { attr: attrs },
+          limit: 5000,
+          group_by: [{ name: 'tag', tags: ['attr'] }],
+        }],
+      }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    const byAttr = {};
+    for (const res of j.queries?.[0]?.results || []) {
+      const g = res.group_by?.find((x) => x.name === 'tag');
+      const attr = g?.group?.attr || res.tags?.attr?.[0];
+      if (attr) byAttr[attr] = res.values || [];
+    }
+    drawChart(m, byAttr);
+    const n = Object.values(byAttr).reduce((s, v) => s + v.length, 0);
+    setText('chart_note', n ? `${n} จุด จาก NETPIE Feed` :
+      'ยังไม่มีข้อมูลใน Feed: เปิด Feed ของ device ใน NETPIE portal และเพิ่ม field ใน Schema (ดู docs/cloud_setup.md)');
+  } catch (e) {
+    drawChart(m, {});
+    setText('chart_note', 'โหลดประวัติไม่ได้: ' + e.message);
+  }
+}
+
+function drawChart(m, byAttr) {
+  const colors = [css('--accent'), css('--warn')];
+  const datasets = m.series.map(([attr, label], i) => ({
+    label,
+    data: (byAttr[attr] || []).map(([t, v]) => ({ x: t, y: v })),
+    borderColor: colors[i], backgroundColor: colors[i],
+    borderWidth: 2, pointRadius: 0, tension: 0.25,
+  }));
+  const grid = css('--grid'), muted = css('--muted');
+  const opts = {
+    responsive: true, maintainAspectRatio: false, animation: false, parsing: false,
+    interaction: { mode: 'index', intersect: false },
+    scales: {
+      x: {
+        type: 'linear', min: Date.now() - rangeH * 3600e3, max: Date.now(),
+        grid: { color: grid }, ticks: { color: muted, maxTicksLimit: 7,
+          callback: (v) => new Date(v).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }) },
+      },
+      y: { grid: { color: grid }, ticks: { color: muted }, title: { display: true, text: m.unit, color: muted } },
+    },
+    plugins: {
+      legend: { display: datasets.length > 1, labels: { color: muted, boxWidth: 12 } },
+      tooltip: { callbacks: { title: (it) => new Date(it[0].parsed.x).toLocaleString('th-TH') } },
+    },
+  };
+  if (chart) chart.destroy();
+  chart = new Chart($('chart'), { type: 'line', data: { datasets }, options: opts });
+}
+
+function segPick(id, key, fn) {
+  const btns = [...document.querySelectorAll(`#${id} button`)];
+  btns.forEach((b) => (b.onclick = () => {
+    btns.forEach((x) => x.classList.toggle('on', x === b));
+    fn(b.dataset[key]);
+    loadHistory();
+  }));
+}
+segPick('metric-seg', 'm', (v) => (metric = v));
+segPick('range-seg', 'r', (v) => (rangeH = Number(v)));
+
 // ---------- start ----------
 function start() {
   clearInterval(pollTimer);
+  clearInterval(histTimer);
   if (!cfg || !cfg.clientId || !cfg.token) { setStatus('ยังไม่ได้ตั้งค่า', 'muted'); openSettings(); return; }
   poll();
   pollTimer = setInterval(poll, POLL_MS);
+  loadHistory();
+  histTimer = setInterval(loadHistory, 60000);
 }
 start();
