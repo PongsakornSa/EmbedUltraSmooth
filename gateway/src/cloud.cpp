@@ -1,5 +1,5 @@
 // cloud.cpp - Wi-Fi, NETPIE (MQTT over TLS, E5), store-and-forward (E4),
-// dashboard commands and OTA updates (E6).
+// dashboard commands, Telegram alerts (M6) and OTA updates (E6).
 #include "app.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -53,6 +53,24 @@ void raiseAlert(const char *key, const char *fmt, ...) {
   va_end(ap);
   Serial.printf("[alert] %s\n", m.text);
   xQueueSend(qAlerts, &m, 0); // dropped if the queue is full
+}
+
+static bool sendTelegram(const char *text) {
+  if (strchr(TELEGRAM_BOT_TOKEN, ':') == nullptr || strstr(TELEGRAM_BOT_TOKEN, "...")) return false;
+  WiFiClientSecure tg;
+  tg.setInsecure(); // encrypted; Telegram certificate not pinned (see README)
+  HTTPClient http;
+  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/sendMessage";
+  if (!http.begin(tg, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  JsonDocument doc;
+  doc["chat_id"] = TELEGRAM_CHAT_ID;
+  doc["text"] = String("[Smart Classroom] ") + text;
+  String body;
+  serializeJson(doc, body);
+  int code = http.POST(body);
+  http.end();
+  return code == 200;
 }
 
 // ------------------------------------------------------------------ snapshot
@@ -226,7 +244,7 @@ void cloudTask(void *) {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   configTzTime("ICT-7", "pool.ntp.org", "time.google.com");
 
-  bool otaStarted = false;
+  bool otaStarted = false, bootAlertSent = false;
   uint32_t lastPublish = 0, lastMqttTry = 0, wifiLostSince = 0;
 
   for (;;) {
@@ -263,6 +281,21 @@ void cloudTask(void *) {
         else g.stats.publishFailed++;
       }
       if (!ok) bufferAppend(snap); // store-and-forward: keep it until the cloud is back
+    }
+
+    // Alerts: only dequeue while online so nothing is lost during an outage
+    if (wifiUp) {
+      if (!bootAlertSent) {
+        bootAlertSent = true;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Gateway online (boot #%lu)", (unsigned long)g.stats.bootCount);
+        sendTelegram(msg);
+      }
+      AlertMsg m;
+      if (xQueueReceive(qAlerts, &m, 0) == pdTRUE) {
+        sendTelegram(m.text);
+        if (mqtt.connected()) mqtt.publish(TOPIC_ALERT, m.text);
+      }
     }
 
     digitalWrite(PIN_LED_STATUS, cloudOk ? HIGH : ((now / 500) % 2));
