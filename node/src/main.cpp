@@ -1,6 +1,6 @@
 // Sensor node (outdoor) - Smart Classroom
 //
-// Reads outdoor PM2.5/PM10 (PMS5003), temperature/humidity (SHT31), rain and smoke (MQ-2),
+// Reads outdoor PM2.5/PM10 (PMS5003), temperature/humidity (DHT22), rain and smoke (MQ-2),
 // then sends a SensorPacket to the gateway over ESP-NOW.
 //
 // Reliability (E4):
@@ -12,18 +12,19 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <Wire.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
+#include <ArduinoOTA.h>
 
 #include "config.h"
+#include "secrets.h"
 #include "protocol.h"
 #include "drivers/pms5003.h"
-#include "drivers/sht31.h"
+#include <DHT.h>
 
 static Pms5003 pms;
-static Sht31 sht;
+static DHT dht22(PIN_DHT, DHT22);
 static Preferences prefs;
 
 static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -31,6 +32,7 @@ static uint8_t gatewayMac[6];
 static bool gatewayKnown = false;
 static uint8_t channel = 1;
 static int failStreak = 0;
+static bool wifiConnected = false;
 
 // ACK handshake between the ESP-NOW callback (Wi-Fi task) and loop()
 static volatile uint32_t ackSeq = 0;
@@ -69,6 +71,14 @@ static void addPeer(const uint8_t *mac) {
 }
 
 static void setChannel(uint8_t ch) {
+  // When joined to the AP, ESP-NOW must stay on the AP's channel for both
+  // the gateway link and OTA. Channel hopping is only used while offline.
+  if (WiFi.status() == WL_CONNECTED) {
+    channel = WiFi.channel();
+    addPeer(BROADCAST);
+    if (gatewayKnown) addPeer(gatewayMac);
+    return;
+  }
   channel = ch;
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
@@ -152,11 +162,80 @@ static void fillHeader(SensorPacket &p, const char *id, int slot) {
   p.uptime_ms = millis();
 }
 
+// KY-037: the AO pin sits near mid-scale and swings with sound, so loudness is
+// the peak-to-peak ADC range over a short window (not a single sample).
+static uint16_t readSoundP2P() {
+  uint16_t lo = 4095, hi = 0;
+  uint32_t start = millis();
+  while (millis() - start < SOUND_WINDOW_MS) {
+    uint16_t v = analogRead(PIN_SOUND_AO);
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return hi >= lo ? hi - lo : 0;
+}
+
+#if MOCK_SENSORS
+// Mock mode (env node_out01_mock): no sensors needed, values keep changing so the
+// whole path node -> gateway -> cloud -> dashboard can be shown. Sent as the real
+// node id (not SF_SIMULATED) so the gateway uses it for control decisions.
+// Cycle = 10 min: PM2.5 crosses the 37.5 limit, rain in minute 7. Smoke (MQ-2) is real.
+static SensorPacket readMockNode() {
+  SensorPacket p;
+  fillHeader(p, NODE_ID, 0);
+  float t = millis() / 1000.0f;
+  float minuteInCycle = fmodf(t / 60.0f, 10.0f);
+  p.pm25 = 32 + 18 * sinf(t * 2 * PI / 300.0f) + random(-2, 3); // 5 min period, ~12-52
+  p.pm10 = p.pm25 * 1.4f + random(0, 4);
+  p.temp_c = 31 + 2.5f * sinf(t * 2 * PI / 600.0f) + random(-3, 4) / 10.0f;
+  p.rh = 65 + 8 * cosf(t * 2 * PI / 600.0f) + random(-2, 3);
+  bool rain = minuteInCycle >= 7 && minuteInCycle < 8;
+  p.rain_raw = rain ? 1200 + random(0, 300) : 3900 + random(0, 150);
+  p.raining = rain;
+  // MQ-2 is wired to this board (GPIO34) -> real reading, not mocked
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; i++) sum += analogRead(PIN_SMOKE_AO);
+  p.smoke_raw = sum / 8;
+  p.sound_raw = readSoundP2P(); // KY-037 is real too
+  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SOUND;
+  if (millis() > SMOKE_WARMUP_MS) {
+    p.smoky = p.smoke_raw > SMOKE_THRESHOLD;
+    p.sensor_flags |= SF_SMOKE;
+  }
+  return p;
+}
+#endif
+
 static SensorPacket readRealNode() {
+#if MOCK_SENSORS
+  return readMockNode();
+#endif
   SensorPacket p;
   fillHeader(p, NODE_ID, 0);
 
-  if (millis() - pms.lastFrameMs() < PMS_STALE_MS && pms.lastFrameMs() != 0) {
+#if DEMO_FAN_TEST
+  // Demo fan test: alternate 60-second high/low feature ranges so the
+  // Gateway's existing model can switch the relay ON and OFF visibly.
+  // This branch deliberately bypasses physical DHT/gas reads.
+  const bool fanOnPhase = ((millis() / 60000UL) % 2U) == 0U;
+  if (fanOnPhase) {
+    p.temp_c = 29.0f + random(0, 21) * 0.1f;
+    p.rh = 70.0f + random(0, 101) * 0.1f;
+    p.smoke_raw = random(650, 751);
+  } else {
+    p.temp_c = 21.0f + random(0, 21) * 0.1f;
+    p.rh = 30.0f + random(0, 101) * 0.1f;
+    p.smoke_raw = random(300, 401);
+  }
+  p.rain_raw = 3900;
+  p.raining = 0;
+  p.smoky = 0;
+  p.sound_raw = readSoundP2P();
+  p.sensor_flags = SF_SHT | SF_DHT_SIMULATED | SF_GAS_SIMULATED | SF_SMOKE | SF_RAIN | SF_SOUND;
+  return p;
+#else
+
+  if (USE_PMS && millis() - pms.lastFrameMs() < PMS_STALE_MS && pms.lastFrameMs() != 0) {
     p.pm25 = pms.pm25();
     p.pm10 = pms.pm10();
     p.sensor_flags |= SF_PMS;
@@ -164,8 +243,9 @@ static SensorPacket readRealNode() {
     p.pm25 = p.pm10 = NAN;
   }
 
-  float t, h;
-  if (sht.read(t, h)) {
+  const float h = dht22.readHumidity();
+  const float t = dht22.readTemperature();
+  if (isfinite(t) && isfinite(h) && h >= 0 && h <= 100 && t >= -40 && t <= 80) {
     p.temp_c = t;
     p.rh = h;
     p.sensor_flags |= SF_SHT;
@@ -173,19 +253,30 @@ static SensorPacket readRealNode() {
     p.temp_c = p.rh = NAN;
   }
 
-  p.rain_raw = analogRead(PIN_RAIN_AO);
-  p.raining = p.rain_raw < RAIN_WET_THRESHOLD;
-  p.sensor_flags |= SF_RAIN;
+  if (USE_RAIN) {
+    p.rain_raw = analogRead(PIN_RAIN_AO);
+    p.raining = p.rain_raw < RAIN_WET_THRESHOLD;
+    p.sensor_flags |= SF_RAIN;
+  } else {
+    p.rain_raw = 0;
+    p.raining = 0; // not fitted: never claim rain
+  }
 
   // MQ-2: average 8 samples to smooth ADC noise
   uint32_t sum = 0;
   for (int i = 0; i < 8; i++) sum += analogRead(PIN_SMOKE_AO);
   p.smoke_raw = sum / 8;
-  if (millis() > SMOKE_WARMUP_MS) { // heater still warming up -> not valid yet
+  if (p.smoke_raw < 20) {
+    p.smoky = 0;
+  } else if (millis() > SMOKE_WARMUP_MS) { // heater still warming up -> not valid yet
     p.smoky = p.smoke_raw > SMOKE_THRESHOLD;
     p.sensor_flags |= SF_SMOKE;
   }
+
+  p.sound_raw = readSoundP2P();
+  p.sensor_flags |= SF_SOUND;
   return p;
+#endif
 }
 
 // Simulated node: plausible values with slow drift + noise.
@@ -203,7 +294,8 @@ static SensorPacket readSimNode(int slot) {
   p.raining = 0;
   p.smoke_raw = 400 + random(0, 50);
   p.smoky = 0;
-  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SMOKE | SF_SIMULATED;
+  p.sound_raw = 40 + random(0, 30);
+  p.sensor_flags = SF_PMS | SF_SHT | SF_RAIN | SF_SMOKE | SF_SOUND | SF_SIMULATED;
   return p;
 }
 
@@ -218,7 +310,68 @@ static void handlePacket(SensorPacket p) {
   if (++failStreak >= FAILS_BEFORE_HOP) { // gateway may be on another channel
     failStreak = 0;
     gatewayKnown = false;
-    setChannel(channel % 13 + 1);
+    if (!wifiConnected) setChannel(channel % 13 + 1);
+  }
+}
+
+// ---------------------------------------------------------------- reading log
+// One block per reading on USB serial: what each sensor gave, and hints when a
+// value looks like a wiring problem. ADC volts are approximate (12 bit, 11 dB).
+static float adcVolts(uint16_t raw) { return raw * 3.3f / 4095.0f; }
+
+static void printReading(const SensorPacket &p) {
+  const char *mockTag = MOCK_SENSORS ? "MOCK   " : "";
+  Serial.printf("\n[read] seq=%lu uptime=%lus%s\n", (unsigned long)p.seq, millis() / 1000,
+                MOCK_SENSORS ? "  (MOCK mode: PMS/DHT22/rain are fake, MQ-2 is real)" : "");
+
+  // PMS5003 (UART)
+  if (p.sensor_flags & SF_PMS) {
+    Serial.printf("  PMS5003 %sOK      PM2.5=%.0f  PM10=%.0f ug/m3\n", mockTag, p.pm25, p.pm10);
+  } else if (!USE_PMS) {
+    // not fitted (USE_PMS 0): no log line
+  } else if (pms.lastFrameMs() == 0) {
+    Serial.printf("  PMS5003 MISSING no frame ever (check TX->GPIO%d, 5V, GND)\n", PIN_PMS_RX);
+  } else {
+    Serial.printf("  PMS5003 STALE   last frame %lus ago\n", (millis() - pms.lastFrameMs()) / 1000);
+  }
+
+  // DHT22 (single-wire GPIO)
+  if (p.sensor_flags & SF_SHT) {
+    Serial.printf("  DHT22   %s%s temp=%.1f C  RH=%.1f %%\n", mockTag,
+                  (p.sensor_flags & SF_DHT_SIMULATED) ? "SIMULATED" : "OK       ", p.temp_c, p.rh);
+  } else {
+    Serial.printf("  DHT22   MISSING/no checksum (check DATA=GPIO%d, 3V3, GND, pull-up)\n", PIN_DHT);
+  }
+
+  // Rain (analog, lower = wetter); no line when not fitted (USE_RAIN 0)
+  if (p.sensor_flags & SF_RAIN) Serial.printf("  Rain    %sraw=%4u  pin=%.2fV  -> %s (wet below %d)\n", mockTag, p.rain_raw,
+                adcVolts(p.rain_raw), p.raining ? "WET" : "dry", RAIN_WET_THRESHOLD);
+
+  // MQ-2 (analog via 10k/20k divider, higher = more smoke)
+  float vPin = adcVolts(p.smoke_raw);
+  Serial.printf("  MQ-2    raw=%4u  pin=%.2fV  AO~%.2fV  -> ", p.smoke_raw, vPin, vPin * 1.5f);
+  if (p.sensor_flags & SF_GAS_SIMULATED) {
+    Serial.printf("SIMULATED (%s phase for fan test)\n",
+                  ((millis() / 60000UL) % 2U) == 0U ? "ON" : "OFF");
+  } else if (p.smoke_raw < 20) {
+    Serial.println("NO SIGNAL");
+  } else if (!(p.sensor_flags & SF_SMOKE)) {
+    Serial.printf("warming up (%lus left)\n", (SMOKE_WARMUP_MS - millis()) / 1000);
+  } else {
+    Serial.printf("%s (smoke above %d)\n", p.smoky ? "SMOKE" : "clear", SMOKE_THRESHOLD);
+  }
+  if (p.smoke_raw < 20) {
+    Serial.printf("          !! ~0V at GPIO%d: MQ-2 not powered (VCC->5V) or AO/divider wire loose\n", PIN_SMOKE_AO);
+  } else if (p.smoke_raw > 4080) {
+    Serial.printf("          !! ADC saturated: AO wired directly? use AO->10k->GPIO%d->20k->GND\n", PIN_SMOKE_AO);
+  }
+
+  // KY-037 (analog, peak-to-peak over SOUND_WINDOW_MS, higher = louder)
+  Serial.printf("  KY-037  p2p=%4u  (GPIO%d, %d ms window)\n", p.sound_raw, PIN_SOUND_AO, SOUND_WINDOW_MS);
+  if (p.sound_raw == 0) {
+    uint16_t level = analogRead(PIN_SOUND_AO);
+    if (level < 20)        Serial.printf("          !! ~0V at GPIO%d: KY-037 not powered or AO loose\n", PIN_SOUND_AO);
+    else if (level > 4080) Serial.printf("          !! ADC saturated at GPIO%d: turn the KY-037 pot\n", PIN_SOUND_AO);
   }
 }
 
@@ -238,13 +391,38 @@ static void printStats() {
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  if (!sht.begin()) Serial.println("[node] SHT31 not found");
-  pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
+  dht22.begin();
+  Serial.printf("[node] DHT22 DATA on GPIO%d\n", PIN_DHT);
+  if (USE_PMS) pms.begin(Serial2, PIN_PMS_RX, PIN_PMS_TX);
+  else Serial.println("[node] PMS5003 disabled (USE_PMS 0)");
+  if (!USE_RAIN) Serial.println("[node] rain sensor disabled (USE_RAIN 0)");
   analogReadResolution(12);
+  randomSeed(esp_random());
 
   WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
+  WiFi.setHostname("exam-barrier-out-01");
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("[node] joining Wi-Fi %s", WIFI_SSID);
+  uint32_t wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 20000) {
+    delay(250);
+    Serial.print('.');
+  }
+  wifiConnected = WiFi.status() == WL_CONNECTED;
+  if (wifiConnected) {
+    Serial.printf("\n[node] Wi-Fi connected, IP %s, channel %u\n",
+                  WiFi.localIP().toString().c_str(), WiFi.channel());
+    ArduinoOTA.setHostname("exam-barrier-out-01");
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([] { Serial.println("[ota] update started"); });
+    ArduinoOTA.onEnd([] { Serial.println("[ota] update complete, rebooting"); });
+    ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[ota] error %u\n", e); });
+    ArduinoOTA.begin();
+    Serial.println("[ota] ready at exam-barrier-out-01.local");
+  } else {
+    Serial.println("\n[node] Wi-Fi unavailable; ESP-NOW channel hopping only, OTA disabled");
+  }
   if (esp_now_init() != ESP_OK) {
     Serial.println("[node] ESP-NOW init failed, restarting");
     delay(1000);
@@ -253,20 +431,19 @@ void setup() {
   esp_now_register_recv_cb(onRecv);
 
   prefs.begin("node", false);
-  setChannel(prefs.getUChar("ch", 1));
+  setChannel(wifiConnected ? WiFi.channel() : prefs.getUChar("ch", 1));
   Serial.printf("[node] %s ready, MAC %s, sim nodes=%d\n", NODE_ID, WiFi.macAddress().c_str(), SIM_EXTRA_NODES);
 }
 
 void loop() {
-  pms.poll(); // keep parsing PMS5003 frames between sends
+  if (wifiConnected) ArduinoOTA.handle();
+  if (USE_PMS) pms.poll(); // keep parsing PMS5003 frames between sends
 
   static uint32_t lastSend = 0, lastStats = 0;
   if (millis() - lastSend >= SEND_INTERVAL_MS) {
     lastSend = millis();
     SensorPacket p = readRealNode();
-    Serial.printf("[node] seq=%lu pm25=%.0f temp=%.1f rh=%.0f rain=%u(%u) smoke=%u(%u)%s\n",
-                  p.seq, p.pm25, p.temp_c, p.rh, p.raining, p.rain_raw, p.smoky, p.smoke_raw,
-                  (p.sensor_flags & SF_SMOKE) ? "" : " warming-up");
+    printReading(p);
     handlePacket(p);
     for (int s = 1; s <= SIM_EXTRA_NODES; s++) handlePacket(readSimNode(s));
   }
